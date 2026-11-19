@@ -787,13 +787,20 @@ class SKF:
         """
 
         self._memory_init = self.model["norm_norm"].get_memory()
+        if self.aux_component is not None:
+            self._aux_context_init = list(self.aux_component.context)
 
     def load_initial_states(self):
         """
-        Restore saved memory into the transition model 'norm_norm' in :attr:`.model`.
+        Restore saved memory into the transition model 'norm_norm' in :attr:`.model`,
+        and the context of the :class:`~canari.component.auxiliary_component.Auxiliary`
+        component, if any.
         """
 
         self.model["norm_norm"].set_memory(memory=self._memory_init)
+        if self.aux_component is not None:
+            self.aux_component.reset()
+            self.aux_component.context = list(self._aux_context_init)
 
     def initialize_states_history(self):
         """

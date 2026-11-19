@@ -217,3 +217,32 @@ def test_skf_filtering_starts_after_the_context_segment():
     assert len(states.mu_posterior) == num_filtered
     assert predictor.context_lengths[0] == 60
     assert len(auxiliary.context) == 60 + num_filtered
+
+
+def test_skf_load_initial_states_restores_auxiliary_context():
+    _, _, _, all_data = make_data()
+    context_data, filter_data = DataProcess.split_at(all_data, 60)
+
+    predictor = RecordingPredictor()
+    auxiliary = Auxiliary(predict_fn=predictor, horizon=HORIZON)
+    noise = WhiteNoise(std_error=0.1)
+    skf = SKF(
+        norm_model=Model(LocalTrend(), auxiliary, noise),
+        abnorm_model=Model(LocalAcceleration(), auxiliary, noise),
+        std_transition_error=1e-4,
+        norm_to_abnorm_prob=1e-4,
+    )
+    skf.initialize_from_context(context_data["y"])
+    skf.save_initial_states()
+
+    first_prob, _ = skf.filter(data=filter_data)
+    num_calls = len(predictor.contexts)
+    skf.load_initial_states()
+    second_prob, _ = skf.filter(data=filter_data)
+
+    # A second run, e.g. on the next synthetic series, starts from the saved context
+    # rather than continuing the previous run's context.
+    assert len(predictor.contexts) == 2 * num_calls
+    for first, second in zip(predictor.contexts[:num_calls], predictor.contexts[num_calls:]):
+        npt.assert_array_equal(first, second)
+    npt.assert_array_equal(first_prob, second_prob)
