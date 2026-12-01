@@ -1,22 +1,3 @@
-"""
-LLM-SSM forecasting: a pretrained time-series foundation model (Chronos-2 small)
-plugged into a state-space model through the `FoundationModel` component.
-
-The foundation model replaces the Bayesian LSTM: it supplies the mean and
-variance of the recurrent-pattern state, while the SSM keeps estimating the
-baseline and the observation noise. Three knobs matter:
-
-    - where filtering starts: everything before it is never filtered, it only
-      serves as context for the foundation model (`DataProcess.split_at` plus
-      `Model.initialize_from_context`);
-    - the context, which then grows by one point at every filtered time step and
-      always ends with the latest foundation-model posterior;
-    - the horizon `H`, the number of steps the foundation model forecasts per
-      call, i.e. how many steps the SSM filters before querying it again.
-
-Requires: `pip install "chronos-forecasting>=2.0" torch`.
-"""
-
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -28,7 +9,7 @@ from chronos import BaseChronosPipeline
 from canari import DataProcess, Model, plot_data, plot_prediction, plot_states
 from canari.component import FoundationModel, LocalTrend, WhiteNoise
 
-HORIZON = 1  # foundation-model calls happen every HORIZON filtered steps
+HORIZON = 12  # foundation-model calls happen every HORIZON filtered steps
 MODEL_ID = "autogluon/chronos-2-small"  # or "amazon/chronos-2": larger, slower
 
 # Read data
@@ -41,14 +22,13 @@ time_series = pd.to_datetime(
 df.index = time_series
 df.index.name = "date_time"
 df.columns = ["values"]
-df = df.iloc[:300]  # keep the run tractable on CPU
 
 # Data pre-processing
 output_col = [0]
 data_processor = DataProcess(
     data=df,
-    train_split=0.8,
-    validation_split=0.1,
+    train_split=0.5,
+    validation_split=0.2,
     output_col=output_col,
 )
 train_data, validation_data, test_data, all_data = data_processor.get_splits()
@@ -59,7 +39,7 @@ pipeline = BaseChronosPipeline.from_pretrained(
 )
 
 
-def llm_predict(context: np.ndarray, horizon: int):
+def chronos_predict(context: np.ndarray, horizon: int):
     """Forecast `horizon` steps from `context`; return per-step mean and variance."""
 
     quantiles, mean = pipeline.predict_quantiles(
@@ -68,16 +48,14 @@ def llm_predict(context: np.ndarray, horizon: int):
         prediction_length=horizon,
         quantile_levels=[0.1587, 0.8413],  # -1 sigma, +1 sigma
     )
-    # Mean for the location, and the +/-1 sigma quantile spread for the scale: the
-    # two moments the Kalman update needs from the foundation model's forecast.
+    # Mean for the location, and the +/-1 sigma quantile spread for the scale
     mu = mean[0][0].cpu().numpy()  # (horizon,)
     q = quantiles[0][0].cpu().numpy()  # (horizon, 2)
     std = (q[:, 1] - q[:, 0]) / 2.0
     return mu, np.maximum(std**2, 1e-6)
 
 
-# Split the series: the training portion is never filtered, it is handed to the
-# foundation model as context. Filtering starts at the validation split.
+# Split the series: training is used as context
 filter_start = data_processor.validation_start
 context_data, filter_data = DataProcess.split_at(all_data, filter_start)
 
@@ -85,18 +63,14 @@ context_data, filter_data = DataProcess.split_at(all_data, filter_start)
 sigma_v = 0.2
 model = Model(
     LocalTrend(),
-    FoundationModel(
-        forecaster=llm_predict, name="chronos2-small", horizon=HORIZON
-    ),
+    FoundationModel(forecaster=chronos_predict, name="chronos2-small", horizon=HORIZON),
     WhiteNoise(std_error=sigma_v),
 )
 
-# Initialize the baseline at the end of the context segment, and seed the
-# foundation model's context with what the baseline does not explain.
+# Initialize the baseline at the end of the context segment
 model.initialize_from_context(context_data["y"])
 
-# Filter the remaining segment. The foundation model is frozen, so a single pass
-# is enough -- no training loop, unlike the LSTM component.
+# Filter the remaining segment
 mu_preds, std_preds, states = model.filter(data=filter_data)
 
 # Unstandardize the predictions, then score the validation and test splits

@@ -16,9 +16,10 @@ class FoundationModel(BaseComponent):
     so that plots and :class:`~canari.data_struct.StatesHistory` refer to it by
     that name.
 
-    The component owns a growing context: the posterior means of its hidden state,
-    one appended per filtered time step, so that the context always ends with the
-    most recently assimilated value. With `max_context_len`, only the most recent
+    The component owns a growing context: at each filtered time step, the posterior
+    mean of its hidden state plus those of the noise hidden states ("white noise"
+    and "autoregression", if used) is appended, so that the context always ends
+    with the most recently assimilated value. With `max_context_len`, only the most recent
     values are kept.
 
     Predictions are made in blocks of `horizon` time steps: `forecaster` is called
@@ -180,7 +181,7 @@ class FoundationModel(BaseComponent):
 
     def update_context(self, value: float):
         """
-        Append a new value, the posterior mean of the hidden state, to the context.
+        Append a new value to the context.
 
         Args:
             value (float): Value to append.

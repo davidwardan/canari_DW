@@ -1,20 +1,3 @@
-"""
-LLM-SKF anomaly detection: a Switching Kalman Filter whose recurrent-pattern
-predictor is a pretrained time-series foundation model (Chronos-2 small), plugged in
-through the `FoundationModel` component.
-
-The SKF switches between a normal model (`LocalTrend`) and an abnormal one
-(`LocalAcceleration`); the foundation model explains the recurrent pattern in
-both. It is queried once per HORIZON steps and the SKF keeps filtering in
-between, appending each foundation-model posterior to its growing context.
-
-Filtering does not start at the beginning of the series: the leading segment is
-never filtered, it only serves as context for the foundation model
-(`DataProcess.split_at` plus `SKF.initialize_from_context`).
-
-Requires: `pip install "chronos-forecasting>=2.0" torch`.
-"""
-
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -60,7 +43,7 @@ pipeline = BaseChronosPipeline.from_pretrained(
 )
 
 
-def llm_predict(context: np.ndarray, horizon: int):
+def chronos_predict(context: np.ndarray, horizon: int):
     """Forecast `horizon` steps from `context`; return per-step mean and variance."""
 
     quantiles, mean = pipeline.predict_quantiles(
@@ -69,28 +52,28 @@ def llm_predict(context: np.ndarray, horizon: int):
         prediction_length=horizon,
         quantile_levels=[0.1587, 0.8413],  # -1 sigma, +1 sigma
     )
-    # Mean for the location, and the +/-1 sigma quantile spread for the scale: the
-    # two moments the Kalman update needs from the foundation model's forecast.
+    # Mean for the location, and the +/-1 sigma quantile spread for the scale
     mu = mean[0][0].cpu().numpy()  # (horizon,)
     q = quantiles[0][0].cpu().numpy()  # (horizon, 2)
     std = (q[:, 1] - q[:, 0]) / 2.0
     return mu, np.maximum(std**2, 1e-6)
 
 
-# Split the series: the training portion is never filtered, it is handed to the
-# foundation model as context. Filtering starts at the validation split.
+# Split the series: training is used as context
 filter_start = data_processor.validation_start
 context_data, filter_data = DataProcess.split_at(all_data, filter_start)
 
-# Components. The same `FoundationModel` instance goes into both models: it owns the
-# growing context, which has to stay unique across the SKF's transition models.
+# Components
 sigma_v = 1e-3
 foundation_model = FoundationModel(
-    forecaster=llm_predict, name="chronos2-small", horizon=HORIZON
+    forecaster=chronos_predict, name="chronos2-small", horizon=HORIZON
 )
 noise = WhiteNoise(std_error=sigma_v)
 
+# Normal model
 norm_model = Model(LocalTrend(), foundation_model, noise)
+
+# Abnormal model
 abnorm_model = Model(LocalAcceleration(), foundation_model, noise)
 
 # SKF
@@ -101,8 +84,7 @@ skf = SKF(
     norm_to_abnorm_prob=1e-3,
 )
 
-# Initialize the baseline at the end of the context segment, and seed the
-# foundation model's context with what the baseline does not explain.
+# Initialize the baseline at the end of the context segment
 skf.initialize_from_context(context_data["y"])
 
 # Anomaly detection over the filtered segment
