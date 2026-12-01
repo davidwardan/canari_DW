@@ -323,9 +323,9 @@ class SKF:
         """
 
         # Create transitional model
-        norm_norm = copy.deepcopy(norm_model)
+        memo = {id(norm_model.foundation_model): norm_model.foundation_model}
+        norm_norm = copy.deepcopy(norm_model, memo)
         norm_norm.lstm_net = norm_model.lstm_net
-        norm_norm.foundation_model = norm_model.foundation_model
         abnorm_abnorm = copy.deepcopy(abnorm_model)
         norm_norm, abnorm_abnorm, states_diff = self._create_compatible_models(
             norm_norm, abnorm_abnorm
@@ -813,7 +813,9 @@ class SKF:
         """
 
         # Create normal model
-        norm_components = list(save_dict["norm_model"]["components"].values())
+        norm_components = copy.deepcopy(
+            list(save_dict["norm_model"]["components"].values())
+        )
         norm_model = Model(*norm_components)
 
         # TODO: trick: run skf.filter to initialize skf.model["norm_norm"] states
@@ -834,7 +836,9 @@ class SKF:
             )
 
         # Create abnormal model
-        ab_components = list(save_dict["abnorm_model"]["components"].values())
+        ab_components = copy.deepcopy(
+            list(save_dict["abnorm_model"]["components"].values())
+        )
         ab_model = Model(*ab_components)
 
         skf = SKF(
@@ -849,6 +853,10 @@ class SKF:
             save_dict["norm_model"]["memory"]["mu_states"],
             save_dict["norm_model"]["memory"]["var_states"],
         )
+        if skf.foundation_model:
+            skf.foundation_model.set_state(
+                save_dict["norm_model"]["memory"]["foundation_model_state"]
+            )
 
         return skf
 

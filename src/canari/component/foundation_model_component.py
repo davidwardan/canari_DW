@@ -150,8 +150,8 @@ class FoundationModel(BaseComponent):
         """
 
         self.context = self._bound(list(state["context"]))
-        self.block_mu = state["block_mu"]
-        self.block_var = state["block_var"]
+        self.block_mu = copy.copy(state["block_mu"])
+        self.block_var = copy.copy(state["block_var"])
         self.offset = state["offset"]
 
     def predict(self) -> Tuple[np.ndarray, np.ndarray]:
@@ -174,8 +174,8 @@ class FoundationModel(BaseComponent):
                 )
             self.offset = 0
 
-        mu = self.block_mu[self.offset : self.offset + 1]
-        var = self.block_var[self.offset : self.offset + 1]
+        mu = self.block_mu[self.offset : self.offset + 1].copy()
+        var = self.block_var[self.offset : self.offset + 1].copy()
         self.offset += 1
         return mu, var
 
