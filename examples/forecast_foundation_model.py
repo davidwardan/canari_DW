@@ -1,6 +1,6 @@
 """
-LLM-SSM forecasting: a pretrained time-series foundation model (Chronos-Bolt)
-plugged into a state-space model through the `Auxiliary` component.
+LLM-SSM forecasting: a pretrained time-series foundation model (Chronos-2 small)
+plugged into a state-space model through the `FoundationModel` component.
 
 The foundation model replaces the Bayesian LSTM: it supplies the mean and
 variance of the recurrent-pattern state, while the SSM keeps estimating the
@@ -10,11 +10,11 @@ baseline and the observation noise. Three knobs matter:
       serves as context for the foundation model (`DataProcess.split_at` plus
       `Model.initialize_from_context`);
     - the context, which then grows by one point at every filtered time step and
-      always ends with the latest auxiliary posterior;
+      always ends with the latest foundation-model posterior;
     - the horizon `H`, the number of steps the foundation model forecasts per
       call, i.e. how many steps the SSM filters before querying it again.
 
-Requires: `pip install chronos-forecasting torch`.
+Requires: `pip install "chronos-forecasting>=2.0" torch`.
 """
 
 import numpy as np
@@ -26,10 +26,10 @@ from pytagi import Normalizer as normalizer
 from chronos import BaseChronosPipeline
 
 from canari import DataProcess, Model, plot_data, plot_prediction, plot_states
-from canari.component import Auxiliary, LocalTrend, WhiteNoise
+from canari.component import FoundationModel, LocalTrend, WhiteNoise
 
 HORIZON = 1  # foundation-model calls happen every HORIZON filtered steps
-MODEL_ID = "amazon/chronos-bolt-tiny"  # -{mini,small,base} trade speed for accuracy
+MODEL_ID = "autogluon/chronos-2-small"  # or "amazon/chronos-2": larger, slower
 
 # Read data
 data_file = "./data/toy_time_series/synthetic_autoregression_periodic.csv"
@@ -63,14 +63,15 @@ def llm_predict(context: np.ndarray, horizon: int):
     """Forecast `horizon` steps from `context`; return per-step mean and variance."""
 
     quantiles, mean = pipeline.predict_quantiles(
-        inputs=torch.tensor(context, dtype=torch.float32),
+        # Chronos-2 inputs are shaped (series, variates, time)
+        inputs=torch.tensor(context, dtype=torch.float32)[None, None, :],
         prediction_length=horizon,
         quantile_levels=[0.1587, 0.8413],  # -1 sigma, +1 sigma
     )
     # Mean for the location, and the +/-1 sigma quantile spread for the scale: the
     # two moments the Kalman update needs from the foundation model's forecast.
-    mu = mean[0].cpu().numpy()  # (horizon,)
-    q = quantiles[0].cpu().numpy()  # (horizon, 2)
+    mu = mean[0][0].cpu().numpy()  # (horizon,)
+    q = quantiles[0][0].cpu().numpy()  # (horizon, 2)
     std = (q[:, 1] - q[:, 0]) / 2.0
     return mu, np.maximum(std**2, 1e-6)
 
@@ -84,7 +85,9 @@ context_data, filter_data = DataProcess.split_at(all_data, filter_start)
 sigma_v = 0.2
 model = Model(
     LocalTrend(),
-    Auxiliary(predict_fn=llm_predict, horizon=HORIZON),
+    FoundationModel(
+        forecaster=llm_predict, name="chronos2-small", horizon=HORIZON
+    ),
     WhiteNoise(std_error=sigma_v),
 )
 
