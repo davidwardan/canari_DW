@@ -1152,17 +1152,37 @@ class Model:
             var_states[lstm_index, lstm_index],
         )
 
+    def _foundation_model_context_value(self, mu_states: np.ndarray) -> float:
+        """
+        Get the value to append to the foundation model's context: the mean of the
+        foundation model's hidden state plus the means of the noise hidden states
+        ("white noise" and "autoregression") used in the model.
+
+        Args:
+            mu_states (np.ndarray): Mean values for hidden states.
+
+        Returns:
+            float: Value to append to the context.
+        """
+
+        index = [self._predictor_states_index()] + [
+            self.get_states_index(noise)
+            for noise in ["white noise", "autoregression"]
+            if noise in self.states_name
+        ]
+        return float(mu_states[index].sum())
+
     def update_foundation_model_context(self, mu_states: np.ndarray):
         """
-        Append the foundation model's hidden state to its context, and store the
-        foundation model's predictions at this time step in
-        :attr:`foundation_model_states_history`.
+        Append the foundation model's hidden state plus the noise hidden states to
+        its context, and store the foundation model's predictions at this time step
+        in :attr:`foundation_model_states_history`.
 
         Args:
             mu_states (np.ndarray): Mean values for hidden states.
         """
 
-        value = mu_states[self._predictor_states_index()].item()
+        value = self._foundation_model_context_value(mu_states)
         self.foundation_model.update_context(value)
         self.foundation_model_states_history.append(
             {
@@ -1285,15 +1305,15 @@ class Model:
             if _state_name == "level":
                 self.mu_states[i] = level
                 if self.var_states[i, i] == 0:
-                    self.var_states[i, i] = 1e-2
+                    self.var_states[i, i] = 1e-5
             elif _state_name == "trend":
                 self.mu_states[i] = slope
                 if self.var_states[i, i] == 0:
-                    self.var_states[i, i] = 1e-2
+                    self.var_states[i, i] = 1e-5
             elif _state_name == "acceleration":
                 self.mu_states[i] = 0
                 if self.var_states[i, i] == 0:
-                    self.var_states[i, i] = 1e-5
+                    self.var_states[i, i] = 1e-6
 
         self._mu_local_level = level
 
@@ -2292,7 +2312,7 @@ class Model:
                     )
                 elif self.foundation_model:
                     self.foundation_model.update_context(
-                        state_sample[predictor_index].item()
+                        self._foundation_model_context_value(state_sample)
                     )
 
                 obs_gen = self.observation_matrix @ state_sample

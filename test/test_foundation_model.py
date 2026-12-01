@@ -6,7 +6,13 @@ import pandas as pd
 import pytest
 
 from canari import DataProcess, Model, SKF
-from canari.component import FoundationModel, LocalAcceleration, LocalTrend, WhiteNoise
+from canari.component import (
+    Autoregression,
+    FoundationModel,
+    LocalAcceleration,
+    LocalTrend,
+    WhiteNoise,
+)
 
 HORIZON = 5
 
@@ -66,10 +72,10 @@ def test_context_grows_with_foundation_model_posterior():
     npt.assert_array_equal(growth, np.full(len(growth), HORIZON))
     assert len(foundation_model.context) == 24 + len(all_data["y"])
 
-    # The appended values are the foundation-model posteriors.
+    # The appended values are the foundation-model + white-noise posteriors.
     foundation_model_posterior = states.get_mean(
         states_name="foundation model", states_type="posterior"
-    )
+    ) + states.get_mean(states_name="white noise", states_type="posterior")
     npt.assert_allclose(foundation_model.context[24:], foundation_model_posterior, rtol=1e-10)
 
 
@@ -478,3 +484,47 @@ def test_name_must_not_clash_with_another_state():
     forecaster = lambda c, h: (np.zeros(h), np.ones(h))
     with pytest.raises(ValueError):
         Model(LocalTrend(), FoundationModel(forecaster=forecaster, name="level"))
+
+
+@pytest.mark.parametrize(
+    "noise_components, noise_states",
+    [
+        ([], []),
+        ([WhiteNoise(std_error=0.1)], ["white noise"]),
+        ([Autoregression(phi=0.5, std_error=0.1)], ["autoregression"]),
+        (
+            # AGVI: only the "autoregression" state is observed
+            [
+                Autoregression(
+                    phi=0.5,
+                    mu_states=[0.0, 0.0, 0.0, 0.01],
+                    var_states=[0.01, 0.01, 1e-6, 0.01],
+                )
+            ],
+            ["autoregression"],
+        ),
+        (
+            [Autoregression(phi=0.5, std_error=0.1), WhiteNoise(std_error=0.1)],
+            ["autoregression", "white noise"],
+        ),
+    ],
+)
+def test_context_gets_foundation_model_plus_noise_posterior(
+    noise_components, noise_states
+):
+    train_data, _, _, all_data = make_data()
+    foundation_model = FoundationModel(
+        forecaster=RecordingPredictor(), horizon=HORIZON, context=[0.0] * 24
+    )
+    model = Model(LocalTrend(), foundation_model, *noise_components)
+    model.auto_initialize_baseline_states(train_data["y"][0:24])
+    _, _, states = model.filter(data=all_data)
+
+    expected = sum(
+        states.get_mean(states_name=name, states_type="posterior")
+        for name in ["foundation model"] + noise_states
+    )
+    npt.assert_allclose(foundation_model.context[24:], expected, rtol=1e-10)
+    # The noise posteriors are not all zero, so the test tells the two apart.
+    for name in noise_states:
+        assert np.any(states.get_mean(states_name=name, states_type="posterior") != 0)
