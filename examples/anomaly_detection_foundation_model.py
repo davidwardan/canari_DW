@@ -1,18 +1,18 @@
 """
 LLM-SKF anomaly detection: a Switching Kalman Filter whose recurrent-pattern
-predictor is a pretrained time-series foundation model (Chronos-Bolt), plugged in
-through the `Auxiliary` component.
+predictor is a pretrained time-series foundation model (Chronos-2 small), plugged in
+through the `FoundationModel` component.
 
 The SKF switches between a normal model (`LocalTrend`) and an abnormal one
 (`LocalAcceleration`); the foundation model explains the recurrent pattern in
 both. It is queried once per HORIZON steps and the SKF keeps filtering in
-between, appending each auxiliary posterior to its growing context.
+between, appending each foundation-model posterior to its growing context.
 
 Filtering does not start at the beginning of the series: the leading segment is
 never filtered, it only serves as context for the foundation model
 (`DataProcess.split_at` plus `SKF.initialize_from_context`).
 
-Requires: `pip install chronos-forecasting torch`.
+Requires: `pip install "chronos-forecasting>=2.0" torch`.
 """
 
 import numpy as np
@@ -22,10 +22,10 @@ import torch
 from chronos import BaseChronosPipeline
 
 from canari import DataProcess, Model, SKF, plot_skf_states
-from canari.component import Auxiliary, LocalAcceleration, LocalTrend, WhiteNoise
+from canari.component import FoundationModel, LocalAcceleration, LocalTrend, WhiteNoise
 
 HORIZON = 3  # foundation-model calls happen every HORIZON filtered steps
-MODEL_ID = "amazon/chronos-bolt-tiny"  # -{mini,small,base} trade speed for accuracy
+MODEL_ID = "autogluon/chronos-2-small"  # or "amazon/chronos-2": larger, slower
 
 # Read data
 data_file = "./data/toy_time_series/sine.csv"
@@ -64,14 +64,15 @@ def llm_predict(context: np.ndarray, horizon: int):
     """Forecast `horizon` steps from `context`; return per-step mean and variance."""
 
     quantiles, mean = pipeline.predict_quantiles(
-        inputs=torch.tensor(context, dtype=torch.float32),
+        # Chronos-2 inputs are shaped (series, variates, time)
+        inputs=torch.tensor(context, dtype=torch.float32)[None, None, :],
         prediction_length=horizon,
         quantile_levels=[0.1587, 0.8413],  # -1 sigma, +1 sigma
     )
     # Mean for the location, and the +/-1 sigma quantile spread for the scale: the
     # two moments the Kalman update needs from the foundation model's forecast.
-    mu = mean[0].cpu().numpy()  # (horizon,)
-    q = quantiles[0].cpu().numpy()  # (horizon, 2)
+    mu = mean[0][0].cpu().numpy()  # (horizon,)
+    q = quantiles[0][0].cpu().numpy()  # (horizon, 2)
     std = (q[:, 1] - q[:, 0]) / 2.0
     return mu, np.maximum(std**2, 1e-6)
 
@@ -81,14 +82,16 @@ def llm_predict(context: np.ndarray, horizon: int):
 filter_start = data_processor.validation_start
 context_data, filter_data = DataProcess.split_at(all_data, filter_start)
 
-# Components. The same `Auxiliary` instance goes into both models: it owns the
+# Components. The same `FoundationModel` instance goes into both models: it owns the
 # growing context, which has to stay unique across the SKF's transition models.
 sigma_v = 1e-3
-auxiliary = Auxiliary(predict_fn=llm_predict, horizon=HORIZON)
+foundation_model = FoundationModel(
+    forecaster=llm_predict, name="chronos2-small", horizon=HORIZON
+)
 noise = WhiteNoise(std_error=sigma_v)
 
-norm_model = Model(LocalTrend(), auxiliary, noise)
-abnorm_model = Model(LocalAcceleration(), auxiliary, noise)
+norm_model = Model(LocalTrend(), foundation_model, noise)
+abnorm_model = Model(LocalAcceleration(), foundation_model, noise)
 
 # SKF
 skf = SKF(

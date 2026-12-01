@@ -328,15 +328,16 @@ class DataProcess:
         """
         Split a data dictionary in two at a given point in time.
 
-        Typical use is to set aside a leading segment of a time series to be used
-        only as context for an external forecaster (see
-        :class:`~canari.component.auxiliary_component.Auxiliary`), while the
-        state-space model filters the remaining segment.
+        It is used to set aside a leading segment of a time series as context for
+        :class:`~canari.component.foundation_model_component.FoundationModel`, while
+        the remaining segment is filtered.
 
         Args:
             data (Dict[str, np.ndarray]): A data dictionary from :meth:`get_splits`.
-            split_point (int or timestamp): Index, or a time-index label, of the first
-                time step of the second segment.
+            split_point (int or str or pd.Timestamp): Index, or time, at which the second
+                segment starts. For a time, the second segment starts at the first
+                time step at or after it, e.g. at midnight for a date on an hourly
+                index.
 
         Returns:
             Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
@@ -349,7 +350,7 @@ class DataProcess:
         """
 
         if not isinstance(split_point, (int, np.integer)):
-            split_point = data["time"].get_loc(split_point)
+            split_point = data["time"].slice_indexer(split_point).start
         if not 0 < split_point < len(data["y"]):
             raise ValueError(
                 f"split_point {split_point} is outside the data "

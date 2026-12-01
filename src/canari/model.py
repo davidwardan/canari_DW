@@ -153,10 +153,6 @@ class Model:
         cls = self.__class__
         obj = cls.__new__(cls)
         memo[id(self)] = obj
-        if self.aux_component is not None:
-            # Share it: it owns the external forecaster and the growing context,
-            # which must stay unique across copies (e.g. SKF's transition models).
-            memo[id(self.aux_component)] = self.aux_component
         for k, v in self.__dict__.items():
             if k in ["lstm_net"]:
                 v = None
@@ -196,8 +192,10 @@ class Model:
         self.lstm_output_history = LstmOutputHistory()
         self.lstm_states_history = []
 
-        # Auxiliary (external forecaster) component, if present
-        self.aux_component = None
+        # Foundation-model-related attributes
+        self.foundation_model = None
+        self.foundation_model_states_history = []
+        self._foundation_model_start_state = None
 
         # Autoregression-related attributes
         self.mu_W2bar = None
@@ -231,12 +229,13 @@ class Model:
     def _initialize_model(self):
         """
         Set up the model by assembling matrices, initializing states,
-        configuring LSTM and autoregressive modules if included.
+        configuring LSTM, foundation model and autoregressive modules if included.
         """
 
         self._assemble_matrices()
         self._assemble_states()
         self._initialize_lstm_network()
+        self._initialize_foundation_model()
         self._initialize_autoregression()
 
     def _assemble_matrices(self):
@@ -319,28 +318,51 @@ class Model:
             self.lstm_net = lstm_component.initialize_lstm_network()
             self.lstm_output_history.initialize(self.lstm_net.lstm_look_back_len)
 
-        aux_component = next(
-            (
-                component
-                for component in self.components.values()
-                if component.component_name == "auxiliary"
-            ),
-            None,
-        )
-        if aux_component:
-            if lstm_component:
-                raise ValueError(
-                    "LstmNetwork and Auxiliary components cannot be used together."
-                )
-            self.aux_component = aux_component
+    def _initialize_foundation_model(self):
+        """
+        Initialize the foundation model if there is a FoundationModel component used.
+        """
+
+        foundation_models = [
+            component
+            for component in self.components.values()
+            if component.component_name == "foundation model"
+        ]
+        if not foundation_models:
+            return
+        if len(foundation_models) > 1:
+            raise ValueError("Only one FoundationModel component can be used.")
+        if self.lstm_net:
+            raise ValueError(
+                "LstmNetwork and FoundationModel components cannot be used together."
+            )
+
+        # The hidden state is found by its name, which must not be used twice
+        self.foundation_model = foundation_models[0]
+        other_states_name = [
+            state
+            for component in self.components.values()
+            if component is not self.foundation_model
+            for state in component.states_name
+        ]
+        if self.foundation_model.name in other_states_name:
+            raise ValueError(
+                f"FoundationModel name '{self.foundation_model.name}' is already the "
+                "name of another hidden state."
+            )
 
     def _predictor_states_index(self) -> Optional[int]:
-        """Return the state index of the external-predictor slot
-        (LstmNetwork's "lstm" or Auxiliary's "auxiliary"), or None."""
+        """
+        Retrieve index of the hidden state predicted by the LSTM or the foundation model.
+
+        Returns:
+            int or None: Index of the state, or None if there is neither.
+        """
+
         if "lstm" in self.states_name:
             return self.get_states_index("lstm")
-        if "auxiliary" in self.states_name:
-            return self.get_states_index("auxiliary")
+        if self.foundation_model is not None:
+            return self.get_states_index(self.foundation_model.name)
         return None
 
     def _initialize_autoregression(self):
@@ -1124,24 +1146,32 @@ class Model:
             var_states (np.ndarray): variance value to be updated to LSTM output history.
         """
 
-        lstm_index = self._predictor_states_index()
+        lstm_index = self.get_states_index("lstm")
         self.lstm_output_history.update(
             mu_states[lstm_index],
             var_states[lstm_index, lstm_index],
         )
 
-    def update_aux_context(self, mu_states: np.ndarray):
+    def update_foundation_model_context(self, mu_states: np.ndarray):
         """
-        Append the auxiliary hidden state to the growing context of the
-        :class:`~canari.component.auxiliary_component.Auxiliary` component, so that
-        the external forecaster sees one more time step at its next call.
+        Append the foundation model's hidden state to its context, and store the
+        foundation model's predictions at this time step in
+        :attr:`foundation_model_states_history`.
 
         Args:
-            mu_states (np.ndarray): State mean vector the auxiliary value is taken from.
+            mu_states (np.ndarray): Mean values for hidden states.
         """
 
-        aux_index = self._predictor_states_index()
-        self.aux_component.update_context(mu_states[aux_index])
+        value = mu_states[self._predictor_states_index()].item()
+        self.foundation_model.update_context(value)
+        self.foundation_model_states_history.append(
+            {
+                "value": value,
+                "block_mu": self.foundation_model.block_mu,
+                "block_var": self.foundation_model.block_var,
+                "offset": self.foundation_model.offset,
+            }
+        )
 
     def get_dict(self, time_step: Optional[int] = None) -> dict:
         """
@@ -1269,19 +1299,17 @@ class Model:
 
     def initialize_from_context(self, data: np.ndarray):
         """
-        Consume a leading segment of a time series as context rather than filtering it.
+        Use a leading segment of a time series as context instead of filtering it.
 
-        The segment is decomposed with
-        :meth:`~canari.data_process.DataProcess.decompose_data`; its linear trend
-        initializes the baseline hidden states **at the end** of the segment, so that
-        filtering can resume at the next time step, and what the trend does not
-        explain seeds the context of the
-        :class:`~canari.component.auxiliary_component.Auxiliary` component, in the
-        units that component appends at every filtered step.
+        The segment is decomposed using
+        :meth:`~canari.data_process.DataProcess.decompose_data`. Its linear trend
+        initializes the baseline hidden states at the end of the segment, so that
+        filtering can start at the next time step. The rest of the segment is the
+        initial context of the foundation model. If there is no level hidden state,
+        the whole segment is the initial context. A segment of one observation sets
+        the level to that observation and the trend to zero.
 
-        Use it together with :meth:`~canari.data_process.DataProcess.split_at` to
-        start filtering partway into a series while the earlier part still serves as
-        context for the external forecaster.
+        Use it together with :meth:`~canari.data_process.DataProcess.split_at`.
 
         Args:
             data (np.ndarray): The leading segment of the time series.
@@ -1293,11 +1321,17 @@ class Model:
         """
 
         data = data.flatten()
-        trend, slope, _, _ = DataProcess.decompose_data(data)
+        if len(data) == 1:
+            trend, slope = data.copy(), 0.0
+        else:
+            trend, slope, _, _ = DataProcess.decompose_data(data)
         self._set_baseline_states(level=trend[-1], slope=slope)
 
-        if self.aux_component:
-            self.aux_component.set_context(data - trend)
+        if self.foundation_model:
+            if "level" in self.states_name:
+                self.foundation_model.set_context(data - trend)
+            else:
+                self.foundation_model.set_context(data)
 
     def set_states(
         self,
@@ -1338,11 +1372,15 @@ class Model:
 
         self.states.initialize(self.states_name)
         self.lstm_states_history = []
+        self.foundation_model_states_history = []
+        if self.foundation_model:
+            self._foundation_model_start_state = self.foundation_model.get_state()
 
     def get_memory(self, time_step: Optional[int] = None) -> dict:
         """
         Get memory which includes :attr:`mu_states`, :attr:`var_states`, :attr:`lstm_output_history`,
-        and **lstm_states** of :attr:`lstm_net`. If `time_step` is provided, obtain the memory at that time step.
+        and **lstm_states** of :attr:`lstm_net`, or the state of :attr:`foundation_model`.
+        If `time_step` is provided, obtain the memory at that time step.
         Otherwise, obtain the memory at the current time step.
 
         Args:
@@ -1356,6 +1394,7 @@ class Model:
         lstm_states = None
         lstm_output_history_mu = None
         lstm_output_history_var = None
+        foundation_model_state = None
 
         if time_step is None:  # save the current memory of model
             mu_states = self.mu_states.copy()
@@ -1364,6 +1403,8 @@ class Model:
                 lstm_states = self.lstm_net.get_lstm_states()
                 lstm_output_history_mu = self.lstm_output_history.mu.copy()
                 lstm_output_history_var = self.lstm_output_history.var.copy()
+            if self.foundation_model:
+                foundation_model_state = self.foundation_model.get_state()
 
         elif time_step == 0:  # save model's memory at t=0
             # mu, var states
@@ -1394,6 +1435,9 @@ class Model:
                     lstm_output_history_mu = lstm_output_history.mu.copy()
                     lstm_output_history_var = lstm_output_history.var.copy()
 
+            if self.foundation_model:
+                foundation_model_state = self._foundation_model_start_state
+
         else:  # save model's memory at t = time_step
             # mu, var states
             mu_states = self.states.mu_smooth[time_step].copy()
@@ -1419,11 +1463,23 @@ class Model:
                     ** 2
                 )
 
+            if self.foundation_model:
+                # context: initial context + values appended up to time_step
+                history = self.foundation_model_states_history[: time_step + 1]
+                foundation_model_state = {
+                    "context": self._foundation_model_start_state["context"]
+                    + [step["value"] for step in history],
+                    "block_mu": history[-1]["block_mu"],
+                    "block_var": history[-1]["block_var"],
+                    "offset": history[-1]["offset"],
+                }
+
         memory["mu_states"] = mu_states
         memory["var_states"] = var_states
         memory["lstm_states"] = lstm_states
         memory["lstm_output_history_mu"] = lstm_output_history_mu
         memory["lstm_output_history_var"] = lstm_output_history_var
+        memory["foundation_model_state"] = foundation_model_state
 
         return memory
 
@@ -1435,7 +1491,8 @@ class Model:
         """
         Set memory which includes :attr:`~canari.model.Model.mu_states`,
         :attr:`~canari.model.Model.var_states`, :attr:`~canari.model.Model.lstm_output_history`
-        and **lstm_states** in :attr:`lstm_net` with smoothed estimates to a specific time step.
+        and **lstm_states** in :attr:`lstm_net` with smoothed estimates to a specific time step,
+        or the state of :attr:`foundation_model` at that time step.
         This is to prepare for the next analysis by ensuring the continuity of these variables,
         e.g., if the next analysis starts from time step `t`, should set the memory to the
         time step `t-1`.
@@ -1460,6 +1517,8 @@ class Model:
                 memory["lstm_output_history_mu"], memory["lstm_output_history_var"]
             )
             self.lstm_net.set_lstm_states(memory["lstm_states"])
+        if self.foundation_model:
+            self.foundation_model.set_state(memory["foundation_model_state"])
 
     def forward(
         self,
@@ -1497,10 +1556,10 @@ class Model:
 
         """
 
-        # External predictor prediction (LSTM or Auxiliary):
+        # LSTM or foundation model prediction:
         lstm_states_index = self._predictor_states_index()
-        if self.aux_component and mu_lstm_pred is None and var_lstm_pred is None:
-            mu_lstm_pred, var_lstm_pred = self.aux_component.predict()
+        if self.foundation_model and mu_lstm_pred is None and var_lstm_pred is None:
+            mu_lstm_pred, var_lstm_pred = self.foundation_model.predict()
         elif self.lstm_net and mu_lstm_pred is None and var_lstm_pred is None:
             if var_input_covariates is not None:
                 mu_lstm_input, var_lstm_input = common.prepare_lstm_input(
@@ -1510,7 +1569,6 @@ class Model:
                 mu_lstm_input, var_lstm_input = common.prepare_lstm_input(
                     self.lstm_output_history, input_covariates
                 )
-
             mu_lstm_pred, var_lstm_pred = self.lstm_net.forward(
                 mu_x=np.float32(mu_lstm_input), var_x=np.float32(var_lstm_input)
             )
@@ -1763,8 +1821,8 @@ class Model:
             if self.lstm_net:
                 self.update_lstm_states_history(index, last_step=len(data["y"]) - 1)
                 self.update_lstm_output_history(mu_states_prior, var_states_prior)
-            elif self.aux_component:
-                self.update_aux_context(mu_states_prior)
+            elif self.foundation_model:
+                self.update_foundation_model_context(mu_states_prior)
 
             # Store variables
             self._set_posterior_states(mu_states_prior, var_states_prior)
@@ -1849,8 +1907,8 @@ class Model:
                 self.update_lstm_output_history(
                     mu_states_posterior, var_states_posterior
                 )
-            elif self.aux_component:
-                self.update_aux_context(mu_states_posterior)
+            elif self.foundation_model:
+                self.update_foundation_model_context(mu_states_posterior)
 
             # Store variables
             self.save_states_history()
@@ -2107,8 +2165,8 @@ class Model:
             num_time_steps (int):
                 Number of timesteps per generated series.
             sample_from_lstm_pred (bool, optional):
-                If False, zeroes out LSTM-derived variance so that the generation
-                ignores the LSTM uncertainty. Defaults to True.
+                If False, zeroes out LSTM- or foundation-model-derived variance so that
+                the generation ignores their uncertainty. Defaults to True.
             time_covariates (np.ndarray of shape (num_time_steps, cov_dim), optional):
                 Time-varying covariates to include in generation. If provided,
                 these will be standardized using `time_covariate_info` and
@@ -2178,6 +2236,11 @@ class Model:
 
             lstm_cell_states = self.lstm_net.get_lstm_states()
 
+        # Get foundation model initialization
+        predictor_index = self._predictor_states_index()
+        if self.foundation_model:
+            foundation_model_state_temp = self.foundation_model.get_state()
+
         for _ in range(num_time_series):
             one_time_series = []
 
@@ -2197,6 +2260,9 @@ class Model:
                         self.lstm_net.lstm_look_back_len
                     )
 
+            if self.foundation_model:
+                self.foundation_model.set_state(foundation_model_state_temp)
+
             # Get the anomaly features
             if add_anomaly:
                 anomaly_mag = np.random.uniform(
@@ -2211,11 +2277,9 @@ class Model:
             for i, x in enumerate(input_covariates):
                 _, _, mu_states_prior, var_states_prior = self.forward(x)
 
-                if "lstm" in self.states_name:
-                    lstm_index = self.states_name.index("lstm")
-                    if not sample_from_lstm_pred:
-                        var_states_prior[lstm_index, :] = 0
-                        var_states_prior[:, lstm_index] = 0
+                if predictor_index is not None and not sample_from_lstm_pred:
+                    var_states_prior[predictor_index, :] = 0
+                    var_states_prior[:, predictor_index] = 0
 
                 state_sample = np.random.multivariate_normal(
                     mu_states_prior.flatten(), var_states_prior
@@ -2223,8 +2287,12 @@ class Model:
 
                 if "lstm" in self.states_name:
                     self.lstm_output_history.update(
-                        state_sample[lstm_index],
-                        np.zeros_like(var_states_prior[lstm_index, lstm_index]),
+                        state_sample[predictor_index],
+                        np.zeros_like(var_states_prior[predictor_index, predictor_index]),
+                    )
+                elif self.foundation_model:
+                    self.foundation_model.update_context(
+                        state_sample[predictor_index].item()
                     )
 
                 obs_gen = self.observation_matrix @ state_sample
@@ -2252,5 +2320,7 @@ class Model:
             else:
                 self.lstm_output_history.initialize(self.lstm_net.lstm_look_back_len)
             self.lstm_net.set_lstm_states(lstm_cell_states)
+        if self.foundation_model:
+            self.foundation_model.set_state(foundation_model_state_temp)
 
         return np.array(time_series_all), input_covariates, anm_mag_all, anm_begin_all
