@@ -528,3 +528,100 @@ def test_context_gets_foundation_model_plus_noise_posterior(
     # The noise posteriors are not all zero, so the test tells the two apart.
     for name in noise_states:
         assert np.any(states.get_mean(states_name=name, states_type="posterior") != 0)
+
+
+def test_skf_load_dict_restores_the_context():
+    predictor = RecordingPredictor()
+    foundation_model = FoundationModel(forecaster=predictor, horizon=HORIZON)
+    noise = WhiteNoise(std_error=0.1)
+    skf = SKF(
+        norm_model=Model(LocalTrend(), foundation_model, noise),
+        abnorm_model=Model(LocalAcceleration(), foundation_model, noise),
+        std_transition_error=1e-4,
+        norm_to_abnorm_prob=1e-4,
+    )
+    skf.initialize_from_context(np.arange(30.0))
+    context = list(foundation_model.context)
+
+    loaded = SKF.load_dict(skf.get_dict())
+    assert loaded.foundation_model is not foundation_model
+    loaded.foundation_model.predict()
+    npt.assert_allclose(predictor.contexts[0], context)
+    assert foundation_model.context == context
+
+
+def test_model_load_dict_has_independent_foundation_model_state():
+    predictor = RecordingPredictor()
+    train_data, _, _, all_data = make_data()
+    model, foundation_model = make_model(predictor)
+    model.auto_initialize_baseline_states(train_data["y"][0:24])
+    filter_data, forecast_data = DataProcess.split_at(all_data, 12)
+    model.filter(data=filter_data)
+    context, offset = list(foundation_model.context), foundation_model.offset
+
+    loaded = Model.load_dict(model.get_dict())
+    assert loaded.foundation_model is not foundation_model
+    assert loaded.foundation_model.forecaster is predictor
+    loaded.initialize_states_history()
+    loaded.forecast(data=forecast_data)
+
+    assert foundation_model.context == context
+    assert foundation_model.offset == offset
+
+
+def test_initial_baseline_variances():
+    # auto_initialize_baseline_states keeps the library's default variances ...
+    model = Model(LocalAcceleration(), WhiteNoise(std_error=0.1))
+    model.auto_initialize_baseline_states(np.sin(np.arange(50) / 3))
+    npt.assert_allclose(np.diag(model.var_states)[:3], [1e-2, 1e-2, 1e-5])
+
+    # ... while initialize_from_context uses tighter ones
+    model = Model(LocalAcceleration(), FoundationModel(forecaster=RecordingPredictor()))
+    model.initialize_from_context(np.sin(np.arange(50) / 3))
+    npt.assert_allclose(np.diag(model.var_states)[:3], [1e-5, 1e-5, 1e-6])
+
+
+def make_skf(foundation_model):
+    noise = WhiteNoise(std_error=0.1)
+    return SKF(
+        norm_model=Model(LocalTrend(), foundation_model, noise),
+        abnorm_model=Model(LocalAcceleration(), foundation_model, noise),
+        std_transition_error=1e-4,
+        norm_to_abnorm_prob=1e-4,
+    )
+
+
+def test_skf_load_dict_keeps_the_reset_context():
+    foundation_model = FoundationModel(forecaster=RecordingPredictor(), horizon=HORIZON)
+    skf = make_skf(foundation_model)
+    skf.initialize_from_context(np.arange(30.0))
+
+    loaded = SKF.load_dict(skf.get_dict())
+    loaded.foundation_model.reset()
+    foundation_model.reset()
+    assert len(foundation_model.context) == 30
+    assert loaded.foundation_model.context == foundation_model.context
+
+
+def ones_forecaster(context, horizon):
+    return np.ones(horizon), np.full(horizon, 0.1)
+
+
+@pytest.mark.parametrize("loader", ["model", "skf"])
+def test_loaded_forecast_block_is_independent(loader):
+    foundation_model = FoundationModel(forecaster=ones_forecaster, horizon=HORIZON)
+    if loader == "model":
+        model = Model(LocalTrend(), foundation_model, WhiteNoise(std_error=0.1))
+        foundation_model.predict()  # partway into a block
+        loaded = Model.load_dict(model.get_dict())
+    else:
+        skf = make_skf(foundation_model)
+        skf.initialize_from_context(np.arange(30.0))
+        foundation_model.predict()  # partway into a block
+        loaded = SKF.load_dict(skf.get_dict())
+
+    # Changing a returned mean changes neither the cached block nor the source
+    mu, _ = loaded.foundation_model.predict()
+    mu[0] = 42.0
+    assert loaded.foundation_model.block_mu[1] == 1.0
+    assert foundation_model.predict()[0][0] == 1.0

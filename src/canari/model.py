@@ -1234,7 +1234,7 @@ class Model:
             >>> loaded_model = Model.load_dict(saved_dict)
         """
 
-        components = list(save_dict["components"].values())
+        components = copy.deepcopy(list(save_dict["components"].values()))
         model = Model(*components)
 
         # TODO: trick: run skf.filter to initialize skf.model["norm_norm"] states
@@ -1292,28 +1292,40 @@ class Model:
         trend, slope, _, _ = DataProcess.decompose_data(data.flatten())
         self._set_baseline_states(level=trend[0], slope=slope)
 
-    def _set_baseline_states(self, level: float, slope: float):
+    def _set_baseline_states(
+        self,
+        level: float,
+        slope: float,
+        var_level: Optional[float] = 1e-2,
+        var_trend: Optional[float] = 1e-2,
+        var_acceleration: Optional[float] = 1e-5,
+    ):
         """
-        Assign means and variances for the baseline hidden states.
+        Assign means and variances for the baseline hidden states. A variance is
+        only assigned if the user did not set one.
 
         Args:
             level (float): Initial mean for the level state.
             slope (float): Initial mean for the trend state.
+            var_level (Optional[float]): Initial variance for the level state.
+            var_trend (Optional[float]): Initial variance for the trend state.
+            var_acceleration (Optional[float]): Initial variance for the
+                acceleration state.
         """
 
         for i, _state_name in enumerate(self.states_name):
             if _state_name == "level":
                 self.mu_states[i] = level
                 if self.var_states[i, i] == 0:
-                    self.var_states[i, i] = 1e-5
+                    self.var_states[i, i] = var_level
             elif _state_name == "trend":
                 self.mu_states[i] = slope
                 if self.var_states[i, i] == 0:
-                    self.var_states[i, i] = 1e-5
+                    self.var_states[i, i] = var_trend
             elif _state_name == "acceleration":
                 self.mu_states[i] = 0
                 if self.var_states[i, i] == 0:
-                    self.var_states[i, i] = 1e-6
+                    self.var_states[i, i] = var_acceleration
 
         self._mu_local_level = level
 
@@ -1345,7 +1357,13 @@ class Model:
             trend, slope = data.copy(), 0.0
         else:
             trend, slope, _, _ = DataProcess.decompose_data(data)
-        self._set_baseline_states(level=trend[-1], slope=slope)
+        self._set_baseline_states(
+            level=trend[-1],
+            slope=slope,
+            var_level=1e-5,
+            var_trend=1e-5,
+            var_acceleration=1e-6,
+        )
 
         if self.foundation_model:
             if "level" in self.states_name:
