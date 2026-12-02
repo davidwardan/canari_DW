@@ -269,6 +269,33 @@ class SKF:
             states_diff (list[str]): Names of states added to source_model.
         """
 
+        ewma_states = [
+            {
+                name
+                for constraint in model.ewma_constraints
+                for name in constraint.states_name
+            }
+            for model in (soure_model, target_model)
+        ]
+        if ewma_states[0] != ewma_states[1]:
+            raise ValueError(
+                "Normal and abnormal models need matching EwmaConstraint components."
+            )
+        target_constraints = {c.source: c for c in target_model.ewma_constraints}
+        for constraint in soure_model.ewma_constraints:
+            other = target_constraints[constraint.source]
+            same_initial_states = np.array_equal(
+                constraint.mu_states, other.mu_states
+            ) and np.array_equal(constraint.var_states, other.var_states)
+            same_settings = all(
+                getattr(constraint, name) == getattr(other, name)
+                for name in ("fast_span", "slow_span", "tau_mean", "tau_slope", "dt")
+            )
+            if not (same_settings and same_initial_states):
+                raise ValueError(
+                    "Normal and abnormal models need matching EwmaConstraint settings."
+                )
+
         pad_row = np.zeros((soure_model.num_states)).flatten()
         pad_col = np.zeros((target_model.num_states)).flatten()
         states_diff = []
@@ -299,6 +326,9 @@ class SKF:
             target_model.process_noise_matrix[index_noise, index_noise] = (
                 soure_model.process_noise_matrix[index_noise, index_noise]
             )
+        # Padding shifts the indices of EWMA sources and memories.
+        soure_model._initialize_ewma()
+        target_model._initialize_ewma()
         return soure_model, target_model, states_diff
 
     def _create_transition_model(
