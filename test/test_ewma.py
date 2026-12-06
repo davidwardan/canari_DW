@@ -853,3 +853,108 @@ def test_skf_needs_matching_constraint_settings():
             std_transition_error=1e-4,
             norm_to_abnorm_prob=1e-4,
         )
+
+
+def test_infer_tolerances_matches_white_noise_variance():
+    rng = np.random.default_rng(123)
+    sigma = 1.4
+    fast_span, slow_span, dt = 6.0, 24.0, 1.0
+    context = sigma * rng.standard_normal(50_000)
+
+    tau_mean, tau_slope = EwmaConstraint.infer_tolerances(
+        context, fast_span=fast_span, slow_span=slow_span, dt=dt
+    )
+    ewma = EwmaConstraint(fast_span=fast_span, slow_span=slow_span, dt=dt)
+    r1, r2 = ewma.rhos
+    w1, w2 = ewma.weights
+    d1, d2 = ewma.lags
+    expected_mean = sigma * np.sqrt((1 - r2) / (1 + r2))
+    p11 = (1 - r1) / (1 + r1) * sigma**2
+    p22 = (1 - r2) / (1 + r2) * sigma**2
+    p12 = w1 * w2 / (1 - r1 * r2) * sigma**2
+    expected_slope = np.sqrt((p11 - 2 * p12 + p22) / (d2 - d1) ** 2)
+
+    np.testing.assert_allclose(tau_mean, expected_mean, rtol=0.04)
+    np.testing.assert_allclose(tau_slope, expected_slope, rtol=0.04)
+
+
+def test_infer_tolerances_removes_aligned_cycle_and_hits_floor():
+    period = 24
+    steps = np.arange(256)
+    pure_cycle_signal = 3.0 * np.sin(2 * np.pi * steps / period) + 0.5
+    cycle = pure_cycle_signal[-period:]
+
+    # With ripple_harmonics=2, both static and adaptive hit floor on a noiseless sine.
+    for std_err, init_std in ((0.0, 0.0), (0.02, 0.5)):
+        tau_mean, tau_slope = EwmaConstraint.infer_tolerances(
+            pure_cycle_signal,
+            fast_span=6.0,
+            slow_span=24.0,
+            cycle=cycle,
+            ripple_harmonics=2,
+            ripple_init_std=init_std,
+            ripple_std_error=std_err,
+            floor=1e-5,
+        )
+        assert tau_mean == 1e-5
+        assert tau_slope == 1e-5
+
+    # Without ripples (ripple_harmonics=0), periodic leakage stays in the inferred tolerances.
+    tm_no_rip, ts_no_rip = EwmaConstraint.infer_tolerances(
+        pure_cycle_signal, fast_span=6.0, slow_span=24.0, cycle=cycle, ripple_harmonics=0
+    )
+    leak_m, leak_s = EwmaConstraint.leakage(cycle, fast_span=6.0, slow_span=24.0)
+    assert 0.5 * leak_m < tm_no_rip <= leak_m
+    assert 0.5 * leak_s < ts_no_rip <= leak_s
+
+
+def test_infer_tolerances_adaptive_ripple_tracks_drifting_cycle():
+    rng = np.random.default_rng(7)
+    period = 24
+    steps = np.arange(256)
+    amp = np.linspace(1.0, 4.0, len(steps))
+    signal = amp * np.sin(2 * np.pi * steps / period) + 0.2 * rng.standard_normal(len(steps))
+    cycle = signal[-period * (len(steps) // period) :].reshape(-1, period).mean(axis=0)
+
+    tm_stat, ts_stat = EwmaConstraint.infer_tolerances(
+        signal,
+        fast_span=6.0,
+        slow_span=24.0,
+        cycle=cycle,
+        ripple_harmonics=2,
+        ripple_init_std=0.0,
+        ripple_std_error=0.0,
+    )
+    tm_adapt, ts_adapt = EwmaConstraint.infer_tolerances(
+        signal,
+        fast_span=6.0,
+        slow_span=24.0,
+        cycle=cycle,
+        ripple_harmonics=2,
+        ripple_init_std=0.5,
+        ripple_std_error=0.02,
+    )
+    assert tm_adapt < tm_stat
+    assert ts_adapt < ts_stat
+
+
+def test_infer_tolerances_dt_scaling():
+    rng = np.random.default_rng(9)
+    context = rng.standard_normal(500)
+    tm1, ts1 = EwmaConstraint.infer_tolerances(context, fast_span=6.0, slow_span=24.0, dt=1.0)
+    tm2, ts2 = EwmaConstraint.infer_tolerances(context, fast_span=12.0, slow_span=48.0, dt=2.0)
+    np.testing.assert_allclose(tm1, tm2, rtol=1e-12)
+    np.testing.assert_allclose(ts1, 2.0 * ts2, rtol=1e-12)
+
+
+def test_infer_tolerances_rejects_invalid_inputs():
+    with pytest.raises(ValueError):
+        EwmaConstraint.infer_tolerances([], fast_span=6.0, slow_span=24.0)
+    with pytest.raises(ValueError):
+        EwmaConstraint.infer_tolerances([1.0, np.nan], fast_span=6.0, slow_span=24.0)
+    with pytest.raises(ValueError):
+        EwmaConstraint.infer_tolerances([1.0, 2.0], fast_span=6.0, slow_span=24.0, cycle=[])
+    with pytest.raises(ValueError):
+        EwmaConstraint.infer_tolerances([1.0, 2.0], fast_span=6.0, slow_span=24.0, ripple_harmonics=2)
+    with pytest.raises(ValueError):
+        EwmaConstraint.infer_tolerances([1.0, 2.0], fast_span=6.0, slow_span=24.0, floor=0.0)

@@ -191,6 +191,172 @@ class EwmaConstraint(BaseComponent):
         mean, slope = constraint._settled_readings(cycle - cycle.mean())
         return float(np.max(np.abs(mean))), float(np.max(np.abs(slope)))
 
+    @staticmethod
+    def infer_tolerances(
+        context: list[float],
+        fast_span: float,
+        slow_span: float,
+        dt: Optional[float] = 1.0,
+        cycle: Optional[list[float]] = None,
+        ripple_harmonics: int = 0,
+        ripple_init_std: float = 0.5,
+        ripple_std_error: float = 0.02,
+        floor: float = 1e-6,
+    ) -> Tuple[float, float]:
+        """
+        Infer mean and slope tolerances (`tau_mean`, `tau_slope`) directly from a
+        detrended history of the source, with no tuning parameter.
+
+        Applies the fast and slow EWMAs to `context` (settled on `cycle` when given).
+        When `ripple_harmonics > 0`, subtracts the corresponding harmonic ripples:
+        using a fixed seeded ripple if both `ripple_init_std` and `ripple_std_error`
+        are zero, or a 4-iteration fixed-point Kalman filter for the adaptive ripple
+        otherwise so in-context cycle drift does not inflate the inferred tolerances.
+        Returns the post-burn-in root-mean-square residual of the mean and slope
+        readings.
+
+        Args:
+            context (list[float]): Detrended history of the source state.
+            fast_span (float): E-folding duration of the fast EWMA.
+            slow_span (float): E-folding duration of the slow EWMA.
+            dt (Optional[float]): Time between consecutive steps, in span units.
+                Defaults to 1.
+            cycle (Optional[list[float]]): One period of the source's typical pattern,
+                ending at the last step of `context`. Defaults to None.
+            ripple_harmonics (int): Number of ripple harmonics to remove before
+                estimating tolerances. Defaults to 0.
+            ripple_init_std (float): Initial ripple std as a fraction of reading
+                leakage. Defaults to 0.5.
+            ripple_std_error (float): Ripple process noise std as a fraction of
+                reading leakage. Defaults to 0.02.
+            floor (float): Minimum returned tolerance, guarding noiseless inputs.
+                Defaults to 1e-6.
+
+        Returns:
+            Tuple[float, float]: Inferred ``(tau_mean, tau_slope)``.
+
+        Examples:
+            >>> tau_mean, tau_slope = EwmaConstraint.infer_tolerances(
+            ...     fm_context, fast_span=12, slow_span=48, cycle=cycle,
+            ...     ripple_harmonics=2,
+            ... )
+            >>> ewma = EwmaConstraint(
+            ...     source="chronos2-small",
+            ...     fast_span=12,
+            ...     slow_span=48,
+            ...     tau_mean=tau_mean,
+            ...     tau_slope=tau_slope,
+            ...     cycle=cycle,
+            ...     ripple_harmonics=2,
+            ... )
+        """
+
+        constraint = EwmaConstraint(
+            fast_span=fast_span,
+            slow_span=slow_span,
+            dt=dt,
+            cycle=cycle,
+            ripple_harmonics=ripple_harmonics,
+            ripple_init_std=ripple_init_std,
+            ripple_std_error=ripple_std_error,
+        )
+        signal = np.ravel(context).astype(float)
+        if len(signal) == 0 or not np.all(np.isfinite(signal)):
+            raise ValueError("EwmaConstraint's context must be nonempty and finite.")
+        if not (np.isfinite(floor) and floor > 0):
+            raise ValueError("EwmaConstraint's tolerance floor must be finite and > 0.")
+
+        if cycle is not None:
+            cycle_raw = np.ravel(cycle).astype(float)
+            signal = signal - cycle_raw.mean()
+            fast_per, slow_per = constraint._settled_ewmas(constraint.cycle)
+            init_phase = (-1 - len(signal)) % len(constraint.cycle)
+            v1, v2 = float(fast_per[init_phase]), float(slow_per[init_phase])
+        else:
+            signal = signal - signal.mean()
+            v1, v2 = 0.0, 0.0
+
+        r1, r2 = constraint.rhos
+        w1, w2 = constraint.weights
+        d1, d2 = constraint.lags
+        fast = np.empty(len(signal), dtype=float)
+        slow = np.empty(len(signal), dtype=float)
+        for idx, value in enumerate(signal):
+            v1 = r1 * v1 + w1 * value
+            v2 = r2 * v2 + w2 * value
+            fast[idx] = v1
+            slow[idx] = v2
+
+        mean_reading = slow
+        slope_reading = (fast - slow) / (d2 - d1)
+        burn = min(int(np.ceil(slow_span / dt)), len(signal) // 2)
+
+        if ripple_harmonics == 0:
+            tau_mean = max(float(np.sqrt(np.mean(mean_reading[burn:] ** 2))), floor)
+            tau_slope = max(float(np.sqrt(np.mean(slope_reading[burn:] ** 2))), floor)
+            return tau_mean, tau_slope
+
+        mean_per, slope_per = constraint._settled_readings(constraint.cycle)
+        freqs = constraint._ripple_frequencies()
+        steps = np.arange(len(signal), dtype=float) - (len(signal) - 1)
+        leak_mean, leak_slope = EwmaConstraint.leakage(
+            constraint.cycle, fast_span, slow_span, dt
+        )
+
+        def _estimate_reading_tau(obs, reading_per, leak):
+            seed = constraint._ripple_seed(reading_per)
+            static_ripple = np.zeros(len(obs), dtype=float)
+            for k, w in enumerate(freqs):
+                static_ripple += (
+                    seed[2 * k] * np.cos(w * steps) + seed[2 * k + 1] * np.sin(w * steps)
+                )
+            tau = max(
+                float(np.sqrt(np.mean((obs[burn:] - static_ripple[burn:]) ** 2))), floor
+            )
+            if (ripple_std_error == 0 and ripple_init_std == 0) or leak == 0:
+                return tau
+
+            n_rip = 2 * ripple_harmonics
+            transition = np.zeros((n_rip, n_rip), dtype=float)
+            mu0 = np.empty(n_rip, dtype=float)
+            s0 = -float(len(obs))
+            for k, w in enumerate(freqs):
+                transition[2 * k : 2 * k + 2, 2 * k : 2 * k + 2] = [
+                    [np.cos(w), np.sin(w)],
+                    [-np.sin(w), np.cos(w)],
+                ]
+                cw, sw = np.cos(w * s0), np.sin(w * s0)
+                a, b = seed[2 * k], seed[2 * k + 1]
+                mu0[2 * k] = a * cw + b * sw
+                mu0[2 * k + 1] = -a * sw + b * cw
+            obs_mat = np.zeros((1, n_rip), dtype=float)
+            obs_mat[0, 0::2] = 1.0
+            proc_cov = (ripple_std_error * leak) ** 2 * np.eye(n_rip)
+            init_cov = (ripple_init_std * leak) ** 2 * np.eye(n_rip)
+            eye = np.eye(n_rip)
+
+            for _ in range(4):
+                mu, cov = mu0.copy(), init_cov.copy()
+                sq_res = np.empty(len(obs), dtype=float)
+                obs_var = tau**2
+                for t, y_t in enumerate(obs):
+                    mu = transition @ mu
+                    cov = transition @ cov @ transition.T + proc_cov
+                    innov_var = float((obs_mat @ cov @ obs_mat.T)[0, 0] + obs_var)
+                    gain = (cov @ obs_mat.T) / innov_var
+                    mu = mu + gain[:, 0] * (y_t - float((obs_mat @ mu)[0]))
+                    i_kh = eye - gain @ obs_mat
+                    cov = i_kh @ cov @ i_kh.T + obs_var * (gain @ gain.T)
+                    post_res = y_t - float((obs_mat @ mu)[0])
+                    post_var = float((obs_mat @ cov @ obs_mat.T)[0, 0])
+                    sq_res[t] = post_res**2 + post_var
+                tau = max(float(np.sqrt(np.mean(sq_res[burn:]))), floor)
+            return tau
+
+        tau_mean = _estimate_reading_tau(mean_reading, mean_per, leak_mean)
+        tau_slope = _estimate_reading_tau(slope_reading, slope_per, leak_slope)
+        return tau_mean, tau_slope
+
     def _settled_ewmas(self, cycle: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         """
         Fast and slow EWMAs over one period of a source repeating `cycle`, once
